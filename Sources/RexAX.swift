@@ -14,6 +14,14 @@ struct RexPane {
     let terminal: AXUIElement
     /// The window-server number of the Rex window that holds the pane.
     let windowNumber: Int
+    /// Which layout the pane is in: a window's tiled layout or one of its floating layers.
+    let layout: Int
+}
+
+/// A divider between two panes, and the layout it belongs to.
+struct RexDivider {
+    let frame: CGRect
+    let layout: Int
 }
 
 /// Reads the Rex app's on-screen layout through the macOS accessibility interface.
@@ -42,34 +50,44 @@ enum RexAX {
         return CGRect(origin: origin, size: size)
     }
 
-    /// Panes and pane dividers (AXSplitter) in every visible Rex window.
-    static func scan(pid: pid_t) -> (panes: [RexPane], dividers: [CGRect]) {
+    /// Panes and pane dividers (AXSplitter) in every visible Rex window. Each layout, the tiled one or a
+    /// floating layer, is an AXSplitGroup "Split layout", so panes and dividers are numbered by the one they are in.
+    static func scan(pid: pid_t) -> (panes: [RexPane], dividers: [RexDivider]) {
         let application = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(application, 0.25)
-        var panes: [RexPane] = []
-        var dividers: [CGRect] = []
+        var scan = Scan()
         for window in attribute(application, kAXWindowsAttribute) as? [AXUIElement] ?? [] {
             if attribute(window, kAXMinimizedAttribute) as? Bool == true { continue }
             var number: CGWindowID = 0
             guard _AXUIElementGetWindow(window, &number) == .success else { continue }
-            collect(window, windowNumber: Int(number), depth: 0, panes: &panes, dividers: &dividers)
+            collect(window, windowNumber: Int(number), layout: 0, depth: 0, into: &scan)
         }
-        return (panes, dividers)
+        return (scan.panes, scan.dividers)
     }
 
-    private static func collect(_ element: AXUIElement, windowNumber: Int, depth: Int,
-                                panes: inout [RexPane], dividers: inout [CGRect]) {
+    private struct Scan {
+        var panes: [RexPane] = []
+        var dividers: [RexDivider] = []
+        var layouts = 0
+    }
+
+    private static func collect(_ element: AXUIElement, windowNumber: Int, layout: Int, depth: Int, into scan: inout Scan) {
         for child in attribute(element, kAXChildrenAttribute) as? [AXUIElement] ?? [] {
             let role = string(child, kAXRoleAttribute)
             let description = string(child, kAXDescriptionAttribute)
             if role == kAXGroupRole, description == "Sidebar Tabs" { continue }
             if role == kAXTextAreaRole, description == "Terminal" {
-                panes.append(RexPane(title: string(element, kAXDescriptionAttribute), content: frame(child),
-                                     terminal: child, windowNumber: windowNumber))
+                scan.panes.append(RexPane(title: string(element, kAXDescriptionAttribute), content: frame(child),
+                                          terminal: child, windowNumber: windowNumber, layout: layout))
             } else if role == kAXSplitterRole {
-                dividers.append(frame(child))
+                scan.dividers.append(RexDivider(frame: frame(child), layout: layout))
             } else if depth < 10 {
-                collect(child, windowNumber: windowNumber, depth: depth + 1, panes: &panes, dividers: &dividers)
+                var inner = layout
+                if role == kAXSplitGroupRole, description == "Split layout" {
+                    scan.layouts += 1
+                    inner = scan.layouts
+                }
+                collect(child, windowNumber: windowNumber, layout: inner, depth: depth + 1, into: &scan)
             }
         }
     }

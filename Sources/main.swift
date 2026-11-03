@@ -3,7 +3,7 @@ import Foundation
 let usage = """
 rex-canvas: open a web page in a canvas beside a Rex pane.
 
-  rex-canvas open URL [--id ID] [--beside BLOCK] [--session SESSION] [--ratio PERCENT] [--split right|left|below|above]
+  rex-canvas open URL [--id ID] [--beside BLOCK] [--session SESSION] [--split right|left|below|above] [--ratio PERCENT] [--float]
   rex-canvas navigate URL [--id ID]
   rex-canvas list [--all]             canvases beside this pane, or every canvas
   rex-canvas focus|reload|close [--id ID]
@@ -13,7 +13,9 @@ rex-canvas: open a web page in a canvas beside a Rex pane.
   rex-canvas screenshot PATH [--id ID]
   rex-canvas quit
 
-open splits BLOCK (default $REX_BLOCK) and covers the new pane with the page. URL may be a URL, host:port or a file path.
+open puts the page beside BLOCK (default $REX_BLOCK). It splits BLOCK when that gives the page the most room, as when
+BLOCK is alone in its tab. Otherwise it opens a floating pane over the panes on BLOCK's roomiest side.
+--split always splits (--ratio is the page's share, default 50); --float always floats. URL may be a URL, host:port or a file path.
 Inside a canvas: cmd+shift+A (or the Ask agent button) sends a question with the selection to the agent pane;
 cmd+option+arrow returns to Rex, cmd+W closes, cmd+R reloads, cmd+[ and cmd+] go back and forward.
 """
@@ -29,7 +31,7 @@ func printJSON(_ value: Any) {
 }
 
 struct Arguments {
-    static let flags: Set<String> = ["all"]
+    static let flags: Set<String> = ["all", "float"]
     var positional: [String] = []
     var options: [String: String] = [:]
 
@@ -92,6 +94,45 @@ func defaultID(for url: String, taken: Set<String>) -> String {
     return candidate
 }
 
+func jsonText(_ value: Any) -> String {
+    String(decoding: try! JSONSerialization.data(withJSONObject: value), as: UTF8.self)
+}
+
+/// The window holding a pane, and the pane's rectangle as [x, y, w, h] fractions of that window, from Rex's session view.
+func paneRect(session: String, block: String) -> (window: String, rect: [Double]) {
+    let view = runRex(["api", "call", "-s", session, "session.view"])
+    guard let json = (try? JSONSerialization.jsonObject(with: view)) as? JSON else { fail("rex session.view returned no JSON") }
+    func find(_ node: JSON) -> [Double]? {
+        if let id = node["block_id"] as? String { return id == block ? node["rect"] as? [Double] : nil }
+        guard let split = node["split"] as? JSON else { return nil }
+        return (split["before"] as? JSON).flatMap(find) ?? (split["after"] as? JSON).flatMap(find)
+    }
+    for window in json["windows"] as? [JSON] ?? [] {
+        for layer in window["layers"] as? [JSON] ?? [] {
+            if let layout = layer["layout"] as? JSON, let rect = find(layout), let id = window["window_id"] as? String {
+                return (id, rect)
+            }
+        }
+    }
+    fail("pane \(block) is not in a window of session \(session); pass its full block ID")
+}
+
+/// The largest strip of the window beside a pane: full height to its left or right, or full width above or below it.
+/// Ties go to the right, then left, below and above.
+func roomiestStrip(beside rect: [Double]) -> [Double] {
+    let (x, y, w, h) = (rect[0], rect[1], rect[2], rect[3])
+    let strips = [[x + w, 0, 1 - x - w, 1], [0, 0, x, 1], [0, y + h, 1, 1 - y - h], [0, 0, 1, y]]
+    return strips.max { $0[2] * $0[3] < $1[2] * $1[3] }!
+}
+
+/// Rounds a rectangle of window fractions inwards, so Rex's check that it fits inside the window holds.
+func fitted(_ rect: [Double]) -> [Double] {
+    let minX = (rect[0] * 10_000).rounded(.up) / 10_000, minY = (rect[1] * 10_000).rounded(.up) / 10_000
+    let maxX = min(1, ((rect[0] + rect[2]) * 10_000).rounded(.down) / 10_000)
+    let maxY = min(1, ((rect[1] + rect[3]) * 10_000).rounded(.down) / 10_000)
+    return [minX, minY, maxX - minX, maxY - minY]
+}
+
 func runRex(_ arguments: [String]) -> Data {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
@@ -110,7 +151,10 @@ func openCanvas(_ args: Arguments) {
     let url = normalise(target)
     let environment = ProcessInfo.processInfo.environment
     guard let session = args.options["session"] ?? environment["REX_SESSION"] else { fail("pass --session or run inside Rex") }
-    guard let beside = args.options["beside"] ?? environment["REX_BLOCK"] else { fail("pass --beside or run inside Rex") }
+    guard let anchor = args.options["beside"] ?? environment["REX_BLOCK"] else { fail("pass --beside or run inside Rex") }
+    // The full block ID, which the session view and canvas scoping use, whatever form --beside took.
+    let inspected = (try? JSONSerialization.jsonObject(with: runRex(["block", "inspect", "-s", session, anchor, "--json"]))) as? JSON
+    guard let beside = (inspected?["block"] as? JSON)?["block_id"] as? String else { fail("rex found no block \(anchor)") }
     guard ensureHelper() else { fail("helper did not start; see \(Paths.log)") }
 
     let existing = request(["command": "list", "all": true])["canvases"] as? [JSON] ?? []
@@ -121,13 +165,43 @@ func openCanvas(_ args: Arguments) {
         return
     }
     let id = args.options["id"] ?? defaultID(for: url, taken: taken)
-    let split = runRex([
-        "split", "-s", session, "-b", beside, "--split=\(args.options["split"] ?? "right")",
-        "--ratio", args.options["ratio"] ?? "50", "--label", "canvas:\(id)", "--focus=false", "--json",
-        "--", selfPath, "stub", id, url, beside,
-    ])
-    guard let created = (try? JSONSerialization.jsonObject(with: split)) as? JSON,
-          let placeholder = (created["block_ids"] as? [String])?.first else { fail("rex split returned no block") }
+    let stub = [selfPath, "stub", id, url, beside]
+    guard let ratio = Double(args.options["ratio"] ?? "50"), ratio > 0, ratio < 100 else { fail("--ratio must be between 1 and 99") }
+    if args.options["split"] != nil, args.options["float"] != nil { fail("pass --split or --float, not both") }
+
+    // Split the pane when that gives the page more room than the roomiest strip beside it, measured by area.
+    // A pane alone in its tab has no strip beside it, so it is split; in a busy tab the page floats over neighbours.
+    var floatBounds: [Double]?
+    var window = ""
+    if args.options["split"] == nil {
+        let pane = paneRect(session: session, block: beside)
+        window = pane.window
+        let strip = roomiestStrip(beside: pane.rect)
+        let splitArea = pane.rect[2] * pane.rect[3] * ratio / 100
+        if strip[2] * strip[3] > splitArea {
+            floatBounds = strip
+        } else if args.options["float"] != nil {
+            // No room beside the pane: float over its right part, where a split would have put the page.
+            let (x, y, w, h) = (pane.rect[0], pane.rect[1], pane.rect[2], pane.rect[3])
+            floatBounds = [x + w * (1 - ratio / 100), y, w * ratio / 100, h]
+        }
+    }
+
+    let created: Data
+    if let floatBounds {
+        let layer: JSON = [
+            "window_id": window, "bounds": fitted(floatBounds), "focus": false,
+            "layout": ["block": ["flavor": "com.superlogical.terminal.shell", "label": "canvas:\(id)", "options": ["command": stub]]],
+        ]
+        created = runRex(["api", "call", "-s", session, "session.new_layer", jsonText(layer)])
+    } else {
+        created = runRex([
+            "split", "-s", session, "-b", beside, "--split=\(args.options["split"] ?? "right")",
+            "--ratio", args.options["ratio"] ?? "50", "--label", "canvas:\(id)", "--focus=false", "--json", "--",
+        ] + stub)
+    }
+    guard let result = (try? JSONSerialization.jsonObject(with: created)) as? JSON,
+          let placeholder = (result["block_ids"] as? [String])?.first else { fail("rex returned no block") }
     let reply = request([
         "command": "ensure", "id": id, "url": url, "session": session, "placeholder": placeholder, "agent_block": beside,
     ])

@@ -144,6 +144,8 @@ final class Canvas: NSObject, NSTextFieldDelegate {
     var terminal: AXUIElement?
     /// The pane's terminal area in global top-left coordinates, as last placed.
     var content = CGRect.zero
+    /// The Rex layout the pane is in (see `RexPane.layout`), so only that layout's dividers move it.
+    var layout = 0
     /// Called with the person's question when they press Enter in the ask field.
     var onSubmitAsk: (String) -> Void = { _ in }
 

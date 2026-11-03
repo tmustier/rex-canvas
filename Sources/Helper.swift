@@ -17,7 +17,7 @@ final class Helper: NSObject, NSApplicationDelegate {
     private var eventStreams: [String: Process] = [:]
     private var observer: AXObserver?
     private var observedPid: pid_t = 0
-    private var dividers: [CGRect] = []
+    private var dividers: [RexDivider] = []
     private var mouseWasDown = false
     private var dividerDrag: DividerDrag?
 
@@ -223,10 +223,13 @@ final class Helper: NSObject, NSApplicationDelegate {
     /// and check against Rex once the button is released.
     private func beginDividerDrag() {
         let mouse = RexAX.mouseLocation()
-        guard let divider = dividers.first(where: { $0.insetBy(dx: -4, dy: -4).contains(mouse) }),
+        // A floating canvas can lie over a divider of the tiled layout; a press there is in the canvas.
+        if canvases.values.contains(where: { $0.shown && $0.window.frame.contains(NSEvent.mouseLocation) }) { return }
+        guard let hit = dividers.first(where: { $0.frame.insetBy(dx: -4, dy: -4).contains(mouse) }),
               let rex = RexAX.app(), RexAX.windowOwner(at: mouse, excluding: getpid()) == rex.processIdentifier else { return }
+        let divider = hit.frame
         let vertical = divider.height > divider.width
-        for canvas in canvases.values where canvas.shown {
+        for canvas in canvases.values where canvas.shown && canvas.layout == hit.layout {
             let pane = canvas.content
             let edge: DividerDrag.Edge?
             if vertical, divider.maxY > pane.minY, divider.minY < pane.maxY {
@@ -294,6 +297,7 @@ final class Helper: NSObject, NSApplicationDelegate {
                 continue
             }
             canvas.terminal = pane.terminal
+            canvas.layout = pane.layout
             place(canvas, pane.content)
             // Float only while the canvas's own Rex window is the frontmost window and Rex or the canvas is active.
             // Otherwise sit directly above that Rex window, so anything in front of it, including another Rex

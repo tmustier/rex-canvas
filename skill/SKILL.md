@@ -10,13 +10,15 @@ description: Show a web page, local HTML file or dev server beside your Rex pane
 ## Open, navigate and close
 
 ```sh
-rex-canvas open http://localhost:3000/          # splits your pane to the right; prints the canvas ID
-rex-canvas open ./report.html --id report --ratio 40
+rex-canvas open http://localhost:3000/          # opens beside your pane; prints the canvas ID
+rex-canvas open ./report.html --id report
 rex-canvas navigate http://localhost:3000/settings --id report
 rex-canvas reload --id report
 rex-canvas close --id report                     # also closes the pane
 rex-canvas list                                   # canvases beside your pane
 ```
+
+`open` picks the roomiest place on its own: a split of your pane when it is alone in its tab, or a floating pane over the panes beside yours when the tab is busy. Only pass `--split right --ratio 40` or `--float` when the person asks for a particular placement.
 
 Commands act on canvases beside your own pane. If `rex-canvas list` shows one, reuse it with `navigate` instead of opening another. Omit `--id` when there is only one. Canvases beside other panes belong to other work: leave them alone.
 
