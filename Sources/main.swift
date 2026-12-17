@@ -105,11 +105,18 @@ func runRex(_ arguments: [String]) -> Data {
     return output
 }
 
+func currentRexSession() -> String? {
+    guard ProcessInfo.processInfo.environment["REX_BLOCK"] != nil,
+          let whoami = (try? JSONSerialization.jsonObject(with: runRex(["whoami", "--json"]))) as? JSON else { return nil }
+    return whoami["session_id"] as? String
+}
+
 func openCanvas(_ args: Arguments) {
     guard let target = args.positional.first else { fail("open needs a URL") }
     let url = normalise(target)
     let environment = ProcessInfo.processInfo.environment
-    guard let session = args.options["session"] ?? environment["REX_SESSION"] else { fail("pass --session or run inside Rex") }
+    // Rex sets REX_BLOCK but not REX_SESSION, so ask Rex which session this pane is in.
+    guard let session = args.options["session"] ?? environment["REX_SESSION"] ?? currentRexSession() else { fail("pass --session or run inside Rex") }
     guard let beside = args.options["beside"] ?? environment["REX_BLOCK"] else { fail("pass --beside or run inside Rex") }
     guard ensureHelper() else { fail("helper did not start; see \(Paths.log)") }
 
